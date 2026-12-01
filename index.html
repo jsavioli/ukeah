@@ -822,42 +822,60 @@ function abrirModalPagar(id, parc) {
    salvarLoc('ukeah_carteiras', carteiras); salvarLoc('ukeah_movimentacoes', movs); salvarLoc('ukeah_fixas', fixas);
    fechar('modal-pagar'); mudarVisao(visaoAtual); toast('✅ Marcado!'); enviarPainel();
  }
-
-    /* VOZ / IA */
-    function abrirModalVoz() { $('voz-txt').value = ''; $('modal-voz').classList.remove('escondido'); }
-    function fecharVoz() { pararMic(); fechar('modal-voz'); }
-    function pararMic() { if (recVoz && ouvindo) try { recVoz.stop(); } catch (e) {} ouvindo = false; $('btn-mic').classList.remove('ouvindo'); $('btn-mic').textContent = '🎙️ Tocar para Falar'; }
-    function alternarMic() {
-      if (ouvindo) return pararMic();
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) return toast('Use o microfone do teclado abaixo');
-      try {
-        recVoz = new SR(); recVoz.lang = 'pt-BR'; recVoz.continuous = true; recVoz.interimResults = true;
-        const base = $('voz-txt').value ? $('voz-txt').value + ' ' : '';
-        recVoz.onresult = ev => { let t = ''; for (let i = 0; i < ev.results.length; i++) t += ev.results[i][0].transcript; $('voz-txt').value = base + t; };
-        recVoz.onerror = recVoz.onend = () => pararMic();
-        recVoz.start(); ouvindo = true; $('btn-mic').classList.add('ouvindo'); $('btn-mic').textContent = '🔴 Ouvindo... Toque para parar';
-      } catch (e) { toast('Use o microfone do teclado abaixo'); }
-    }
-    async function enviarIA() {
-      pararMic();
-      const frase = $('voz-txt').value.trim(); if (!frase) return toast('Fale ou escreva o que aconteceu');
-      const btn = $('btn-ia'); btn.disabled = true; btn.textContent = '✨ Analisando...';
-      const quem = visaoAtual === 'p2' ? 'p2' : 'p1', dc = `${hoje()} ${agora()}`;
-      try {
-        const res = await (await fetch(API_URL, {
-          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ acao: 'interpretarVoz', frase, quemFalou: quem, nomeQuemFalou: config[quem].nome, dataCompleta: dc, carteiras: carteiras.map(c => ({ id: c.id, dono: c.dono, nome: c.nome })), categorias: config.categorias })
-        })).json();
-        if (!res.ok || !Array.isArray(res.itens) || !res.itens.length) throw 0;
-        res.itens.forEach((it, idx) => {
-          const orig = carteiras.find(c => c.id === it.carteiraId) || carteiras.find(c => c.dono === (it.dono || quem)) || carteiras[0];
-          const dest = it.tipo === 'transferencia' ? (carteiras.find(c => c.id === it.carteiraDestinoId) || carteiras[1] || orig) : null;
-          pendentes.push({ id: 'p_' + Date.now() + '_' + idx, criadoEm: Date.now() + idx, fraseOriginal: frase, tipo: it.tipo || 'saida', dono: orig ? orig.dono : quem, donoDestino: dest ? dest.dono : '', carteiraId: orig ? orig.id : '', carteiraNome: orig ? orig.nome : '', carteiraDestinoId: dest ? dest.id : '', carteiraDestinoNome: dest ? dest.nome : '', categoria: it.categoria || config.categorias[0], descricao: it.descricao || frase, valor: Number(it.valor) || 0, data: dc });
-        });
-        salvarLoc('ukeah_pendentes', pendentes); fecharVoz(); mudarVisao(visaoAtual); toast('⏳ Salvo para confirmar!'); enviarPainel();
-      } catch (e) { toast('⚠️ Não foi possível interpretar'); } finally { btn.disabled = false; btn.textContent = '✨ Interpretar'; }
-    }
+/* VOZ / IA (Áudio real + Texto) */
+ let gravador = null, pedacosAudio = [], streamMic = null, enviarAoParar = false;
+ function abrirModalVoz() { $('voz-txt').value = ''; $('modal-voz').classList.remove('escondido'); }
+ function fecharVoz() { pararMic(false); fechar('modal-voz'); }
+ function pararMic(enviar) {
+   enviarAoParar = Boolean(enviar);
+   if (gravador && ouvindo) try { gravador.stop(); } catch (e) {}
+   if (!enviar && streamMic) { streamMic.getTracks().forEach(t => t.stop()); streamMic = null; }
+   ouvindo = false; $('btn-mic').classList.remove('ouvindo'); $('btn-mic').textContent = '🎙️ Tocar para Falar';
+ }
+ function alternarMic() {
+   if (ouvindo) return pararMic(true);
+   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast('Microfone indisponível neste aparelho');
+   navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+     streamMic = stream; pedacosAudio = []; enviarAoParar = true;
+     const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus'
+                : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm'
+                : (MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : ''));
+     gravador = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+     gravador.ondataavailable = e => { if (e.data && e.data.size > 0) pedacosAudio.push(e.data); };
+     gravador.onstop = () => {
+       const tipo = (gravador.mimeType || 'audio/webm').split(';')[0];
+       const blob = new Blob(pedacosAudio, { type: tipo });
+       if (streamMic) { streamMic.getTracks().forEach(t => t.stop()); streamMic = null; }
+       if (!enviarAoParar || blob.size < 400) return;
+       const r = new FileReader();
+       r.onloadend = () => { const b64 = String(r.result || '').split(',')[1] || ''; if (b64) enviarIA(b64, tipo); };
+       r.readAsDataURL(blob);
+     };
+     gravador.start(); ouvindo = true;
+     $('btn-mic').classList.add('ouvindo'); $('btn-mic').textContent = '⏹️ Parar e Enviar para IA';
+   }).catch(() => toast('Permita o microfone nas configurações do Chrome!'));
+ }
+ async function enviarIA(audioBase64, audioMime) {
+   if (!audioBase64) pararMic(false);
+   const frase = $('voz-txt').value.trim();
+   if (!frase && !audioBase64) return toast('Fale ou escreva o que aconteceu');
+   const btn = $('btn-ia'); btn.disabled = true; btn.textContent = '✨ Gemini analisando...';
+   const quem = visaoAtual === 'p2' ? 'p2' : 'p1', dc = `${hoje()} ${agora()}`;
+   try {
+     const res = await (await fetch(API_URL, {
+       method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+       body: JSON.stringify({ acao: 'interpretarVoz', frase, audioBase64: audioBase64 || '', audioMime: audioMime || '', quemFalou: quem, nomeQuemFalou: config[quem].nome, dataCompleta: dc, carteiras: carteiras.map(c => ({ id: c.id, dono: c.dono, nome: c.nome })), categorias: config.categorias })
+     })).json();
+     if (!res.ok || !Array.isArray(res.itens) || !res.itens.length) throw new Error(res.erro || 'Sem retorno');
+     const textoFinal = res.transcricao || frase || 'Áudio enviado';
+     res.itens.forEach((it, idx) => {
+       const orig = carteiras.find(c => c.id === it.carteiraId) || carteiras.find(c => c.dono === (it.dono || quem)) || carteiras[0];
+       const dest = it.tipo === 'transferencia' ? (carteiras.find(c => c.id === it.carteiraDestinoId) || carteiras[1] || orig) : null;
+       pendentes.push({ id: 'p_' + Date.now() + '_' + idx, criadoEm: Date.now() + idx, fraseOriginal: textoFinal, tipo: it.tipo || 'saida', dono: orig ? orig.dono : quem, donoDestino: dest ? dest.dono : '', carteiraId: orig ? orig.id : '', carteiraNome: orig ? orig.nome : '', carteiraDestinoId: dest ? dest.id : '', carteiraDestinoNome: dest ? dest.nome : '', categoria: it.categoria || config.categorias[0], descricao: it.descricao || textoFinal, valor: Number(it.valor) || 0, data: dc });
+     });
+     salvarLoc('ukeah_pendentes', pendentes); fecharVoz(); mudarVisao(visaoAtual); toast('⏳ Salvo para confirmar!'); enviarPainel();
+   } catch (e) { toast('⚠️ Erro IA: ' + (e.message || 'Tente novamente')); } finally { btn.disabled = false; btn.textContent = '✨ Interpretar'; }
+ }
     function confirmarPend(id) {
       const p = pendentes.find(x => x.id === id); if (!p) return;
       const v = Number(p.valor) || 0; if (v <= 0) return editarPend(id);
